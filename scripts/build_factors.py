@@ -172,13 +172,38 @@ def fetch_tpex_snapshot(session):
     return out
 
 
+class FinMindQuotaError(RuntimeError):
+    """FinMind 額度用盡（402）。繼續逐檔請求只會耗時間，應立即中止整體執行。"""
+
+
+class DataGuardrailError(RuntimeError):
+    """新產出列數異常（0 列或遠低於既有資料），拒絕覆寫舊資料。"""
+
+
+def _is_quota_error(status, msg):
+    return status == 402 or "upper limit" in str(msg or "").lower()
+
+
+def _is_dataset_unavailable(status, msg):
+    """資料集需要更高帳號等級（如 TaiwanStockMarketValue 需贊助等級）。
+
+    這類錯誤逐檔重試永遠不會成功，應停用該 dataset 改走降級路徑，
+    避免每一檔都浪費一次額度。
+    """
+    text = str(msg or "").lower()
+    return status == 400 and ("level" in text or "sponsor" in text)
+
+
 class FinMind:
     def __init__(self, token, session, delay_sec=0.35):
         self.token = token
         self.session = session
         self.delay = delay_sec
+        self.disabled_datasets = set()
 
     def get(self, dataset, **params):
+        if dataset in self.disabled_datasets:
+            return []
         q = {"dataset": dataset, **{k: v for k, v in params.items() if v not in (None, "")}}
         if self.token:
             q["token"] = self.token
@@ -188,10 +213,25 @@ class FinMind:
                 log(f"⏳ FinMind 速率限制，等待 5 秒（{dataset} data_id={params.get('data_id')}）")
                 time.sleep(5)
                 resp = self.session.get(FINMIND_API, params=q, timeout=30)
+            if resp.status_code == 402:
+                raise FinMindQuotaError(
+                    f"FinMind 額度用盡（HTTP 402，{dataset} data_id={params.get('data_id')}），中止執行")
             data = resp.json()
-            if data.get("status") not in (200, None):
-                log(f"⚠ FinMind {dataset} 回應 status={data.get('status')} msg={data.get('msg')}")
+            status = data.get("status")
+            msg = data.get("msg")
+            if _is_quota_error(status, msg):
+                raise FinMindQuotaError(
+                    f"FinMind 額度用盡（status={status} msg={msg}，{dataset}），中止執行")
+            if _is_dataset_unavailable(status, msg):
+                self.disabled_datasets.add(dataset)
+                log(f"⚠ FinMind {dataset} 目前帳號等級不可用（status={status} msg={msg}），"
+                    "本次執行停用此 dataset，改走降級處理，不再逐檔請求。")
+                return []
+            if status not in (200, None):
+                log(f"⚠ FinMind {dataset} 回應 status={status} msg={msg}")
             return data.get("data", [])
+        except FinMindQuotaError:
+            raise
         except Exception as e:  # noqa: BLE001
             log(f"⚠ FinMind 請求失敗 {dataset} data_id={params.get('data_id')}: {e}")
             return []
@@ -254,6 +294,59 @@ def latest_market_value(rows):
         return None
 
 
+def resolve_market_value(mv_hist, last_close, trade_value):
+    """回傳 (market_value, mv_available)。
+
+    TaiwanStockMarketValue 需贊助等級，register 帳號拿不到時以
+    snapshot 已有欄位「收盤價 × 成交金額」做流動性代理值（既有降級方式），
+    Size 因子照常計算、其餘因子不受影響，前端以 mv_available=False 標示 ≈。
+    """
+    market_value = latest_market_value(mv_hist)
+    if market_value is not None:
+        return market_value, True
+    return last_close * (trade_value or 0), False
+
+
+def existing_row_count(path):
+    """讀既有產出檔的列數；檔案不存在或損壞時回傳 0（不擋首次產出）。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    count = data.get("row_count")
+    if isinstance(count, int) and count >= 0:
+        return count
+    rows = data.get("rows")
+    return len(rows) if isinstance(rows, list) else 0
+
+
+def validate_row_count(new_count, existing_count):
+    """資料護欄：新產出異常時拒絕覆寫，避免空資料洗掉上一份好資料。
+
+    - 新產出 0 列：一律拒絕（額度用盡、快照異常等都會造成 0 列）。
+    - 既有 >= 50 列且新產出 < 既有 50%：拒絕，視為部分失敗。
+    """
+    if new_count <= 0:
+        raise DataGuardrailError(
+            f"新產出列數為 {new_count}，拒絕覆寫既有資料（既有 {existing_count} 列）")
+    if existing_count >= 50 and new_count < existing_count * 0.5:
+        raise DataGuardrailError(
+            f"新產出列數 {new_count} 遠低於既有 {existing_count} 列（<50%），"
+            "疑似部分失敗，拒絕覆寫既有資料")
+
+
+def write_payload(payload, output):
+    """護欄檢查通過後才以暫存檔 + os.replace 原子寫入，失敗不動舊檔。"""
+    validate_row_count(payload.get("row_count", 0), existing_row_count(output))
+    directory = os.path.dirname(output) or "."
+    os.makedirs(directory, exist_ok=True)
+    tmp_path = output + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp_path, output)
+
+
 def build(args):
     session = requests.Session()
     session.headers.update({"User-Agent": "taiwan-factor-screener/1.0"})
@@ -297,19 +390,23 @@ def build(args):
     end_date = today.isoformat()
 
     rows = []
+    mv_proxy_count = 0
     for i, c in enumerate(candidates, 1):
         if i % 25 == 0 or i == len(candidates):
             log(f"  進度 {i}/{len(candidates)}")
 
+        # 先查歷史股價並做資料不足檢查，通過才查其餘 dataset，省額度。
+        # FinMind 402 會以 FinMindQuotaError 直接中止整體執行（見 FinMind.get）。
         price_hist = fm.get("TaiwanStockPrice", data_id=c["stock_id"], start_date=price_start, end_date=end_date)
-        mv_hist = fm.get("TaiwanStockMarketValue", data_id=c["stock_id"], start_date=mv_start)
-        fin_hist = fm.get("TaiwanStockFinancialStatements", data_id=c["stock_id"], start_date=fin_start)
-        bal_hist = fm.get("TaiwanStockBalanceSheet", data_id=c["stock_id"], start_date=fin_start)
 
         closes = [float(r["close"]) for r in price_hist if to_num(r.get("close"))]
         closes = [v for v in closes if v > 0]
         if len(closes) < min(20, momentum_lookback_days) and args.exclude_thin:
             continue
+
+        mv_hist = fm.get("TaiwanStockMarketValue", data_id=c["stock_id"], start_date=mv_start)
+        fin_hist = fm.get("TaiwanStockFinancialStatements", data_id=c["stock_id"], start_date=fin_start)
+        bal_hist = fm.get("TaiwanStockBalanceSheet", data_id=c["stock_id"], start_date=fin_start)
 
         last_close = closes[-1] if closes else c["close"]
         mom_idx = max(0, len(closes) - 1 - momentum_lookback_days)
@@ -333,10 +430,10 @@ def build(args):
         bvps = (last_close / pbr) if pbr and pbr > 0 else None
         roe = (eps_ttm / bvps) if (bvps and eps_series) else None
 
-        market_value = latest_market_value(mv_hist)
-        mv_available = market_value is not None
+        market_value, mv_available = resolve_market_value(
+            mv_hist, last_close, c.get("trade_value"))
         if not mv_available:
-            market_value = last_close * (c.get("trade_value") or 0)
+            mv_proxy_count += 1
 
         rows.append({
             "stock_id": c["stock_id"],
@@ -362,12 +459,17 @@ def build(args):
             "exclude_loss": args.exclude_loss,
         },
         "note": "TWSE/TPEx 全市場快照僅提供產生當下最新一個交易日的資料，沒有回溯查詢。",
+        "degraded": {
+            "disabled_datasets": sorted(fm.disabled_datasets),
+            "mv_proxy_count": mv_proxy_count,
+        },
         "row_count": len(rows),
         "rows": rows,
     }
-    os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
-    with open(args.output, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+    if mv_proxy_count:
+        log(f"⚠ {mv_proxy_count}/{len(rows)} 檔市值使用 snapshot 代理值（mv_available=false）")
+    # 護欄：列數異常（0 列或遠低於既有）時拒絕覆寫，以非零 exit 讓 workflow 紅燈。
+    write_payload(payload, args.output)
     log("完成。")
 
 
@@ -386,4 +488,8 @@ def parse_args():
 
 
 if __name__ == "__main__":
-    build(parse_args())
+    try:
+        build(parse_args())
+    except (FinMindQuotaError, DataGuardrailError) as e:
+        log(f"❌ {e}。既有資料檔未被覆寫。")
+        sys.exit(1)
