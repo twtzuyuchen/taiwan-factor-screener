@@ -20,7 +20,7 @@
 - **CORS**：伺服器對伺服器的請求不受瀏覽器同源政策限制；瀏覽器直接呼叫 TWSE/TPEx 官方 API 實測會被擋下（CORS 不開放），改成 GitHub Actions 執行就沒有這個問題。
 - **等待時間 / 速率限制**：資料是排程算好的，打開網頁就直接看到結果，不用每次等好幾分鐘逐檔抓取；FinMind 的請求也分散在排程執行的時候，不會卡在你使用網頁的當下。
 
-代價：資料不是「即時」的，是照排程更新（預設平日收盤後跑一次），如果想要更新更頻繁，需要調整排程或手動觸發 workflow。
+代價：資料不是「即時」的，是照排程更新。排程採觸發式設計（見下方「開啟 GitHub Actions 排程」）：每週一、週四檢查一次，距上次成功更新滿 45 天才跑全量，所以資料可能舊到 45 天；想要最新資料時可隨時手動觸發 workflow。
 
 ---
 
@@ -42,7 +42,7 @@
 
 Actions 預設是開的，不需要額外設定。`.github/workflows/update-factors.yml` 裡已經排好：
 
-- **自動排程**：平日台北時間 15:00（收盤後）自動執行一次，抓最新快照、算好分數、把 `data/factors_latest.json` commit 回 repo。
+- **自動排程（觸發式）**：每週一、週四台北時間 15:00 輕量檢查一次（`scripts/check_stale.py`）。GitHub 公開 repo 若 60 天沒有活動，排程會被自動停用；為節省 FinMind 額度，不再平日每日全量更新，而是距上次成功更新 ≥45 天（或資料為 0 列/損壞）才跑全量、把 `data/factors_latest.json` commit 回 repo（commit 本身就是 repo 活動，可重置 60 天停用計時；45 天門檻留約兩週緩衝給失敗重跑）。未達門檻直接結束、不耗額度。代價是資料可能舊到 45 天，網頁上會顯示資料產生時間，判讀排名時請留意新鮮度。
 - **手動觸發**：到 repo 的 **Actions** 分頁 → 左側選「Update factor data」→ 右上角「Run workflow」，可以自訂：
   - 選股池大小（預設 200）
   - 動能回看季數（預設 2 季，約 126 個交易日；可填小數，例如 0.5）
@@ -88,7 +88,7 @@ Repo 頁面 → **Settings → Pages** → Source 選「Deploy from a branch」�
 ## 已知限制 / 你可能要注意的事
 
 - **資料不是即時的**：TWSE/TPEx 官方 API 本身就只提供「最新一個交易日」的快照、沒有回溯查詢，加上 GitHub Actions 是排程執行，所以你看到的永遠是「上次排程執行當下」的最新收盤資料，不是你打開網頁那一刻的即時報價。
-- **排程時間可能需要微調**：預設抓平日台北時間 15:00，如果那個時間點 TWSE/TPEx 官方資料還沒更新完成（例如遇到特殊延遲），可能抓到前一個交易日的資料。可以自行調整 `.github/workflows/update-factors.yml` 裡的 cron 時間，或改成手動觸發。
+- **排程時間可能需要微調**：觸發式排程在每週一、週四台北時間 15:00 檢查、達 45 天門檻才抓資料；如果那個時間點 TWSE/TPEx 官方資料還沒更新完成（例如遇到特殊延遲），可能抓到前一個交易日的資料。可以自行調整 `.github/workflows/update-factors.yml` 裡的 cron 時間，或改成手動觸發。
 - **欄位名稱可能對不上**：TWSE/TPEx 官方 API 與 FinMind 資料集的實際 JSON 欄位名稱，是我依官方文件描述推斷、無法在建置環境即時連線測試確認，`scripts/build_factors.py` 開頭的 `TWSE_FIELDS` / `TPEX_FIELDS` 針對每個欄位都列了幾個候選名稱去嘗試比對，但仍可能有出入。如果 Actions 執行完 `data/factors_latest.json` 裡 `row_count` 是 0 或數字明顯不對，去 repo 的 **Actions** 分頁點進那次執行紀錄看 log（腳本會印出每一步的筆數與警告），照 log 訊息調整對應的欄位名稱。
 - **FinMind 速率限制**：免費方案仍有每小時請求數限制。選股池開太大（例如全市場 1700+ 檔）可能導致單次 workflow 執行時間拉長或中途被限速；`build_factors.py` 有內建重試與延遲（`--delay`，預設 0.35 秒/次），必要時可以調高。GitHub Actions 單次 job 預設有執行時間上限（免費方案通常是 6 小時），對這個工具來說通常不是問題，但選股池數百檔以上時，建議先用手動觸發測試一次完整跑完的時間。
 - **規模因子的市值資料**：`TaiwanStockMarketValue` 查不到時會自動退回「收盤價 × 成交金額」的流動性代理值（不是真的市值），表格中會用 `≈` 標示。
@@ -106,7 +106,8 @@ taiwan-factor-screener/
 ├── data/
 │   └── factors_latest.json             ← GitHub Actions 產生的選股結果（含佔位初始值）
 ├── scripts/
-│   └── build_factors.py                ← 伺服器端執行的資料建置腳本
+│   ├── build_factors.py                ← 伺服器端執行的資料建置腳本
+│   └── check_stale.py                  ← 觸發式排程閘門（滿 45 天才跑全量）
 ├── .github/workflows/
 │   └── update-factors.yml              ← 排程 + 手動觸發的 GitHub Actions workflow
 ├── requirements.txt                    ← Python 依賴（只有 requests）
